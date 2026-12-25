@@ -5,7 +5,7 @@
   <p>
     <img alt="Manifest V3" src="https://img.shields.io/badge/Manifest-V3-4285F4?style=flat-square">
     <img alt="Chrome 116+" src="https://img.shields.io/badge/Chrome-116%2B-34A853?style=flat-square&logo=googlechrome&logoColor=white">
-    <img alt="Version" src="https://img.shields.io/badge/version-1.0.1-FF9900?style=flat-square">
+    <img alt="Version" src="https://img.shields.io/badge/version-1.0.2-FF9900?style=flat-square">
     <img alt="No build step" src="https://img.shields.io/badge/build-none-6E7781?style=flat-square">
   </p>
 </div>
@@ -198,6 +198,19 @@ KumaDownloader/
 不需要。分片下载与合并都在本机完成，只有视频与封面本身从亚马逊 CDN 获取；没有自建服务器，也没有任何遥测。
 
 ## 更新日志
+
+### v1.0.2
+
+- 修复切换商品/站内锚点跳转后，旧的嗅探 URL 仍残留、页面收起面板丢失状态的问题
+- 修复视频延迟出现时面板要等 3 秒才弹出的问题（改为立即重扫）
+- 修复点击下载后立刻取消无效的问题
+- 修复封面与时长探测完成后再次扫描会丢失、且重复请求的问题
+- 修复中段视频直链被截断（`.mp4.480.mp4`）、HLS 清晰度被 480p 直链拉低、邻近字段串扰的问题
+- HLS 下载支持 `EXT-X-BYTERANGE` 分片；TS 回退路径复用已下载分片，不再重复请求
+- 修复 Windows 保留名/尾点目录导致保存失败（自动清洗并回退到下载根目录）
+- 修复「另存为」取消被当成错误并重复重试的问题
+- 修复损坏的设置值未回退默认值的问题
+- 忽略 `#` 锚点变化，评论/详情跳转不再误触发面板休眠
 
 ### v1.0.1
 
