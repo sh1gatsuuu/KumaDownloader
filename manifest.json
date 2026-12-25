@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "KumaDownloader",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "KumaDownloader：自动检测亚马逊商品页的主播/商品/达人/A+ 与买家评论视频，右侧悬浮窗预览封面与时长，支持自定义保存目录并一键下载 MP4。",
   "minimum_chrome_version": "116",
   "icons": {
