@@ -64,6 +64,7 @@ function sanitizeName(s) {
 }
 
 const DEFAULT_DIR = 'Amazon视频';
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 
 function sanitizeDir(s) {
   if (s === undefined || s === null) return DEFAULT_DIR;
@@ -71,11 +72,15 @@ function sanitizeDir(s) {
     .replace(/\\/g, '/')
     .split('/')
     .map(function (seg) {
-      return seg.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim();
+      var x = seg.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().replace(/[ .]+$/g, '');
+      if (!x || x === '.' || x === '..') return '';
+      if (WINDOWS_RESERVED_RE.test(x)) x = '_' + x;
+      return x;
     })
-    .filter(function (seg) { return !!seg && seg !== '.' && seg !== '..'; })
+    .filter(Boolean)
     .join('/')
-    .slice(0, 60);
+    .slice(0, 60)
+    .replace(/[\/ .]+$/g, '');
 }
 
 function buildFilename(task, ext, meta) {
@@ -88,6 +93,10 @@ function buildFilename(task, ext, meta) {
   else if (task.quality) q = task.quality;
   else q = '高清';
   return (dir ? dir + '/' : '') + asin + '_' + label + '_' + title + '_' + q + '.' + ext;
+}
+
+function isCancelError(err) {
+  return /cancel/i.test(String((err && err.message) || err || ''));
 }
 
 function sleep(ms) {
@@ -154,6 +163,15 @@ chrome.tabs.onRemoved.addListener(function (tabId) {
   tabVideos.delete(tabId);
 });
 
+// 同一标签页导航到别的商品页时，清掉上一页嗅探到的 URL，避免串到新页面列表
+try {
+  chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
+    if (changeInfo && changeInfo.status === 'loading') {
+      tabVideos.delete(tabId);
+    }
+  });
+} catch (e) { /* ignore */ }
+
 /* ---------- 下载任务 ---------- */
 
 async function startDownload(tabId, video, mode, settings) {
@@ -192,24 +210,45 @@ async function startDownload(tabId, video, mode, settings) {
 
   if (!isHls) {
     const filename = buildFilename(task, 'mp4', { height: video.mp4Height || 480 });
+    let downloadId = 0;
+    let finalName = filename;
     try {
-      const downloadId = await chrome.downloads.download({
+      downloadId = await chrome.downloads.download({
         url: video.mp4,
         filename: filename,
         saveAs: askWhere,
         conflictAction: 'uniquify'
       });
-      task.downloadId = downloadId;
-      task.filename = filename;
-      task.state = 'downloading';
-      persistTasks();
-      notifyTab(tabId, { type: 'AVD_PROGRESS', taskId: id, key: task.videoKey, state: 'downloading', progress: 0, stage: '直链下载中' });
-      return { ok: true, taskId: id };
     } catch (err) {
-      tasks.delete(id);
-      persistTasks();
-      return { ok: false, error: '无法创建下载：' + (err && err.message || err) };
+      if (isCancelError(err)) {
+        tasks.delete(id);
+        persistTasks();
+        return { ok: false, canceled: true, error: '' };
+      }
+      // 自定义目录被系统拒绝（保留名/超长等）时退回下载根目录重试
+      try {
+        const rootTask = Object.assign({}, task, { dir: '' });
+        const rootName = buildFilename(rootTask, 'mp4', { height: video.mp4Height || 480 });
+        downloadId = await chrome.downloads.download({
+          url: video.mp4,
+          filename: rootName,
+          saveAs: askWhere,
+          conflictAction: 'uniquify'
+        });
+        finalName = rootName;
+      } catch (err2) {
+        tasks.delete(id);
+        persistTasks();
+        if (isCancelError(err2)) return { ok: false, canceled: true, error: '' };
+        return { ok: false, error: '无法创建下载：' + (err2 && err2.message || err2) };
+      }
     }
+    task.downloadId = downloadId;
+    task.filename = finalName;
+    task.state = 'downloading';
+    persistTasks();
+    notifyTab(tabId, { type: 'AVD_PROGRESS', taskId: id, key: task.videoKey, state: 'downloading', progress: 0, stage: '直链下载中' });
+    return { ok: true, taskId: id };
   }
 
   try {
@@ -230,6 +269,7 @@ async function startDownload(tabId, video, mode, settings) {
     notifyTab(tabId, { type: 'AVD_ERROR', taskId: id, key: task.videoKey, error: task.error });
     tasks.delete(id);
     persistTasks();
+    scheduleOffscreenClose();
   });
   return { ok: true, taskId: id };
 }
@@ -257,10 +297,16 @@ async function handleJobDone(msg) {
       conflictAction: 'uniquify'
     });
   } catch (err) {
-    // 文件名不合法时退回简单文件名
+    if (isCancelError(err)) {
+      notifyTab(task.tabId, { type: 'AVD_ERROR', taskId: task.id, key: task.videoKey, error: '已取消', canceled: true });
+      revokeBlob(msg.blobUrl);
+      tasks.delete(task.id);
+      persistTasks();
+      return;
+    }
+    // 自定义目录或文件名被系统拒绝时，退回下载根目录并使用简短文件名
     try {
-      const dirPrefix = sanitizeDir(task.dir);
-      const fallbackName = (dirPrefix ? dirPrefix + '/' : '') + sanitizeName(task.asin || 'amazon') + '_' + task.id + '.' + task.ext;
+      const fallbackName = sanitizeName(task.asin || 'amazon') + '_' + task.id + '.' + task.ext;
       downloadId = await chrome.downloads.download({
         url: msg.blobUrl,
         filename: fallbackName,
@@ -269,12 +315,16 @@ async function handleJobDone(msg) {
       });
       task.filename = fallbackName;
     } catch (err2) {
-      task.state = 'error';
-      task.error = '保存失败：' + (err2 && err2.message || err2);
-      notifyTab(task.tabId, { type: 'AVD_ERROR', taskId: task.id, key: task.videoKey, error: task.error });
       revokeBlob(msg.blobUrl);
       tasks.delete(task.id);
       persistTasks();
+      if (isCancelError(err2)) {
+        notifyTab(task.tabId, { type: 'AVD_ERROR', taskId: task.id, key: task.videoKey, error: '已取消', canceled: true });
+        return;
+      }
+      task.state = 'error';
+      task.error = '保存失败：' + (err2 && err2.message || err2);
+      notifyTab(task.tabId, { type: 'AVD_ERROR', taskId: task.id, key: task.videoKey, error: task.error });
       return;
     }
   }
@@ -291,6 +341,13 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (msg.target === 'offscreen') return; // 发给 offscreen 文档的消息
 
   const type = msg.type;
+
+  if (type === 'AVD_NET_RESET') {
+    const tabId = sender.tab && sender.tab.id;
+    if (tabId != null) tabVideos.delete(tabId);
+    sendResponse({ ok: true });
+    return;
+  }
 
   if (type === 'AVD_NET_LIST') {
     const tabId = sender.tab && sender.tab.id;
