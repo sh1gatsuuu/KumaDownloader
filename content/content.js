@@ -319,7 +319,21 @@
   }
 
   function applyVideos(videos) {
-    state.videos = videos || [];
+    const prevByKey = state.byKey || {};
+    const nextVideos = videos || [];
+    nextVideos.forEach(function (v) {
+      const old = prevByKey[v.key];
+      if (!old) return;
+      if (!v.duration && old.duration) {
+        v.duration = old.duration;
+        v.durationSec = old.durationSec || P.parseDurationText(old.duration);
+      }
+      if (!v.durationSec && old.durationSec) v.durationSec = old.durationSec;
+      if (!v.thumb && old.thumb) v.thumb = old.thumb;
+      if (old._durQueued) v._durQueued = true;
+      if (old._posterQueued) v._posterQueued = true;
+    });
+    state.videos = nextVideos;
     state.byKey = {};
     state.videos.forEach(function (v) { state.byKey[v.key] = v; });
     updateCounts();
@@ -469,16 +483,22 @@
   let setStatus = null;
   let statusTimer = null;
 
+  const WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
   function normalizeDir(raw) {
     return String(raw == null ? '' : raw)
       .replace(/\\/g, '/')
       .split('/')
       .map(function (seg) {
-        return seg.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim();
+        var x = seg.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().replace(/[ .]+$/g, '');
+        if (!x || x === '.' || x === '..') return '';
+        if (WIN_RESERVED_RE.test(x)) x = '_' + x;
+        return x;
       })
-      .filter(function (seg) { return !!seg && seg !== '.' && seg !== '..'; })
+      .filter(Boolean)
       .join('/')
-      .slice(0, 60);
+      .slice(0, 60)
+      .replace(/[\/ .]+$/g, '');
   }
 
   function syncSettingsUI() {
@@ -493,8 +513,8 @@
         const saved = res && res[SETTINGS_KEY];
         if (saved && typeof saved === 'object') {
           settings = {
-            dir: saved.dir === undefined ? DEFAULT_SETTINGS.dir : normalizeDir(saved.dir),
-            askWhere: !!saved.askWhere
+            dir: typeof saved.dir === 'string' ? normalizeDir(saved.dir) : DEFAULT_SETTINGS.dir,
+            askWhere: saved.askWhere === true
           };
           syncSettingsUI();
         }
@@ -873,11 +893,25 @@
     applyState(findItem(key), v);
   }
 
+  function listSignature() {
+    return state.videos.map(function (v) {
+      return [
+        v.key,
+        v.hls ? 'h' : '',
+        v.mp4 ? 'm' : '',
+        v.source || '',
+        v.duration ? 'd' : '',
+        v.thumb ? 't' : '',
+        v.quality || '',
+        v.author || '',
+        v.title || ''
+      ].join('|');
+    }).join(',');
+  }
+
   function renderList() {
     const videos = state.videos;
-    const sig = videos.map(function (v) {
-      return v.key + '|' + (v.hls ? 'h' : '') + (v.mp4 ? 'm' : '') + '|' + (v.source || '') + '|' + (v.duration ? 'd' : '') + '|' + (v.thumb ? 't' : '');
-    }).join(',');
+    const sig = listSignature();
     if (sig === state.listSig) {
       updateCounts();
       return;
@@ -944,6 +978,8 @@
     cur.duration = dur;
     cur.durationSec = sec || P.parseDurationText(dur);
     updateItemDuration(v.key, cur.duration);
+    // 同步签名，避免下一次重扫因 d 标记变化而整表重建（会重置滚动位置）
+    state.listSig = listSignature();
   }
 
   function applyProbePoster(v, poster, sec) {
@@ -958,6 +994,7 @@
       cur.durationSec = sec;
       updateItemDuration(v.key, cur.duration);
     }
+    state.listSig = listSignature();
   }
 
   async function probeDuration(v) {
@@ -1107,6 +1144,7 @@
     st.error = '';
     st.filename = '';
     st.taskId = '';
+    st.cancelRequested = false;
     renderItemState(video.key);
 
     chrome.runtime.sendMessage({
@@ -1116,18 +1154,38 @@
       settings: { dir: settings.dir, askWhere: settings.askWhere }
     }, function (resp) {
       if (chrome.runtime.lastError || !resp || !resp.ok) {
-        st.state = 'error';
-        st.error = (resp && resp.error) || (chrome.runtime.lastError && chrome.runtime.lastError.message) || '发送失败';
+        st.cancelRequested = false;
+        if (resp && resp.canceled) {
+          st.state = 'idle';
+          st.progress = 0;
+          st.stage = '';
+          st.error = '';
+          st.taskId = '';
+        } else {
+          st.state = 'error';
+          st.error = (resp && resp.error) || (chrome.runtime.lastError && chrome.runtime.lastError.message) || '发送失败';
+        }
         renderItemState(video.key);
         return;
       }
       st.taskId = resp.taskId || '';
+      if (st.cancelRequested && st.taskId) {
+        st.cancelRequested = false;
+        chrome.runtime.sendMessage({ type: 'AVD_CANCEL', taskId: st.taskId }, function () {
+          if (chrome.runtime.lastError) { /* ignore */ }
+        });
+      }
     });
   }
 
   function cancelDownload(key) {
     const st = dl[key];
-    if (!st || !st.taskId) return;
+    if (!st) return;
+    if (!st.taskId) {
+      // 下载请求尚未返回 taskId 时先记下取消意图，回调到达后立即补发取消
+      if (st.state === 'running' || st.state === 'saving') st.cancelRequested = true;
+      return;
+    }
     chrome.runtime.sendMessage({ type: 'AVD_CANCEL', taskId: st.taskId }, function () {
       if (chrome.runtime.lastError) { /* ignore */ }
     });
@@ -1213,6 +1271,11 @@
     state.listSig = '';
     Object.keys(dl).forEach(function (k) { delete dl[k]; });
     lastScanAt = 0;
+    try {
+      chrome.runtime.sendMessage({ type: 'AVD_NET_RESET' }, function () {
+        if (chrome.runtime.lastError) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
   }
 
   function onNavigate() {
@@ -1224,7 +1287,7 @@
   }
 
   let started = false;
-  let lastHref = location.href;
+  let lastHref = location.pathname + location.search;
 
   function startScanning() {
     if (started) return;
@@ -1246,13 +1309,15 @@
     } catch (e) { /* ignore */ }
 
     scheduleScan(250);
-    setTimeout(function () { scheduleScan(1200); }, 1200);
-    setTimeout(function () { scheduleScan(3500); }, 3500);
+    setTimeout(function () { scheduleScan(0); }, 1200);
+    setTimeout(function () { scheduleScan(0); }, 3500);
   }
 
   function handleLocationChange() {
-    if (location.href === lastHref) return;
-    lastHref = location.href;
+    // 只用 pathname + search 判定页面切换；页内锚点 #reviews 等 hash 变化不应重扫/收起面板
+    const key = location.pathname + location.search;
+    if (key === lastHref) return;
+    lastHref = key;
     if (isProductPage()) {
       onNavigate();
       if (!started) startScanning();
