@@ -104,6 +104,16 @@
     try { return JSON.parse(s); } catch (e) { return null; }
   }
 
+  /* 在 JS 单引号字符串中找真正的结束位置：跳过反斜杠转义，避免标题里的 \' 被误当结尾 */
+  function findJsStringEnd(html, start) {
+    for (var i = start; i < html.length - 1; i++) {
+      var c = html.charAt(i);
+      if (c === '\\') { i++; continue; }
+      if (c === "'" && html.charAt(i + 1) === ')') return i;
+    }
+    return -1;
+  }
+
   /* ---------- 来源 1：主图区 videos（ImageBlockATF） ---------- */
 
   function parseImageBlockVideos(html) {
@@ -115,7 +125,7 @@
     var ia = html.indexOf(markerA);
     if (ia >= 0) {
       var start = ia + markerA.length;
-      var end = html.indexOf("')", start);
+      var end = findJsStringEnd(html, start);
       if (end > start) {
         var raw = html.slice(start, end).replace(/\\'/g, "'");
         var arrA = tryParseJson(raw);
@@ -290,11 +300,48 @@
     return t;
   }
 
+  /* 找到包含指定位置的最近一个花括号对象（限制扫描长度，防止大页面开销） */
+  function enclosingJsonObject(text, idx) {
+    var searchFrom = idx;
+    var tries = 0;
+    while (tries < 6) {
+      tries++;
+      var start = text.lastIndexOf('{', searchFrom);
+      if (start < 0 || idx - start > 1200) return '';
+      var depth = 0, inStr = false, esc = false;
+      var limit = Math.min(text.length, start + 5000);
+      for (var i = start; i < limit; i++) {
+        var c = text.charAt(i);
+        if (inStr) {
+          if (esc) esc = false;
+          else if (c === '\\') esc = true;
+          else if (c === '"') inStr = false;
+        } else {
+          if (c === '"') inStr = true;
+          else if (c === '{') depth++;
+          else if (c === '}') {
+            depth--;
+            if (depth === 0) return i > idx ? text.slice(start, i + 1) : '';
+          }
+        }
+      }
+      searchFrom = start - 1;
+      if (searchFrom < 0) break;
+    }
+    return '';
+  }
+
   /* 在 HTML 中定位视频 URL，并提取其邻近的封面 / 时长 / 标题 / 高度字段 */
   function pickNearbyFields(text, url) {
     var res = { thumb: '', duration: '', durationSec: 0, title: '', height: 0 };
     var idx = text.indexOf(url);
     if (idx < 0) return res;
+    // 优先在同一个 JSON 对象内提取，避免拿到上一条视频的字段
+    var scoped = enclosingJsonObject(text, idx);
+    if (scoped && scoped.indexOf(url) >= 0) {
+      text = scoped;
+      idx = text.indexOf(url);
+    }
     var spans = [600, 1800];
     for (var s = 0; s < spans.length; s++) {
       var span = spans[s];
@@ -319,7 +366,7 @@
     var out = [];
     var seen = {};
     var clean = html.replace(/&quot;|&#34;/g, '"').replace(/\\"/g, '"');
-    var re = /https?:\/\/[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?/gi;
+    var re = /https?:\/\/[^\s"'<>\\]+?\.(?:m3u8|mp4)(?![.\w])(?:\?[^\s"'<>\\]*)?/gi;
     var m;
     while ((m = re.exec(clean))) {
       var url = normalizeUrl(m[0].replace(/[),;]+$/, ''));
@@ -365,8 +412,8 @@
   }
 
   function formatDuration(sec) {
-    sec = Math.round(sec || 0);
-    if (!sec) return '';
+    sec = Math.round(Number(sec) || 0);
+    if (!isFinite(sec) || sec <= 0) return '';
     var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
     var mm = (h ? String(m).padStart(2, '0') : String(m));
     return (h ? h + ':' : '') + mm + ':' + String(s).padStart(2, '0');
@@ -445,7 +492,14 @@
     out.forEach(function (e) {
       if (!e.duration && e.durationSec) e.duration = formatDuration(e.durationSec);
       var bestHls = e.hlsHeight || guessHeightFromUrl(e.hls) || 0;
-      e.height = Math.max(e.height || 0, bestHls);
+      var bestMp4 = e.mp4Height || guessHeightFromUrl(e.mp4) || 0;
+      e.mp4Height = bestMp4;
+      if (e.hls) {
+        // HLS 存在时以 HLS 高度为准；未知时不拿 480p 直链的高度冒充
+        e.height = bestHls;
+      } else {
+        e.height = Math.max(e.height || 0, bestMp4);
+      }
       e.quality = e.height ? e.height + 'p' : (e.hls ? '高清' : (e.mp4 ? '标清' : ''));
       e.sourceLabel = SOURCE_LABEL[e.source] || SOURCE_LABEL.other;
       e.title = (e.title || '').trim();
